@@ -10,6 +10,8 @@ The project investigates the relationship between fire incidents in BRIS (DSB) a
 - BRIS Excel exports are cleaned and stored in a local DuckDB database (`src/bris.py`)
 - Station list and daily weather observations can be downloaded from Frost (`src/frost.py`)
 - Data quality notebook (`notebooks/02_bris_datakvalitet.ipynb`)
+- Incidents matched to nearest weather station, station-day panel (`src/matching.py`)
+- Population and dwellings per municipality from SSB (`src/ssb.py`)
 
 ## Setup
 
@@ -44,6 +46,12 @@ FROST_CLIENT_ID=<your Frost client id>
    python -m src.matching
    ```
 
+5. Download population and dwellings per municipality from Statistics Norway (SSB, open data, no key needed, takes a few seconds):
+   ```bash
+   python -m src.ssb
+   ```
+   SSB numbers are fetched for today's municipality structure (code list "Kommuner 2024, sammenslåtte tidsserier"), so they match the municipality numbers in BRIS for all years.
+
 Everything is stored in `data/processed/master.duckdb`.
 
 | Table | Content |
@@ -57,6 +65,8 @@ Everything is stored in `data/processed/master.duckdb`.
 | `stasjon_kjerne` | Core stations with temperature on ≥ 80 % of days |
 | `hendelse_stasjon` | Each incident → nearest core station and distance (km) |
 | `panel_stasjon_dag` | One row per core station and day: weather, lags and incident counts per group |
+| `ssb_befolkning` | Population per municipality and year (1 January), SSB table 07459 |
+| `ssb_boliger` | Dwellings per municipality and year by building type, plus share of small houses, SSB table 06265 |
 
 ## Data and privacy
 
@@ -70,6 +80,8 @@ The `data/` folder is in `.gitignore` and must never be committed.
 - `src/bris.py` - reading and cleaning BRIS exports
 - `src/frost.py` - Frost API (stations and daily observations)
 - `src/matching.py` - spatiotemporal matching of incidents and weather
+- `src/ssb.py` - population and dwellings per municipality from SSB
+- `src/dashboard.py` - local HTML page with a municipality-level map and charts
 - `src/db.py` - DuckDB helpers
 - `figs/` - aggregated figures (no personal data)
 - `notebooks/` - exploratory notebooks
