@@ -2,8 +2,8 @@
 
     python -m src.dashboard
 
-Skriver data/processed/kart.html (under data/, så den committes aldri – den
-inneholder koordinater for brannhendelser). Åpne filen i en nettleser.
+Skriver data/processed/kart.html (under data/, så den committes aldri). Kartet viser
+kun antall hendelser per kommune, ikke koordinater for enkelthendelser. Åpne filen i en nettleser.
 """
 
 from __future__ import annotations
@@ -14,6 +14,10 @@ from src import db
 from src.config import PROCESSED_DIR
 
 OUT = PROCESSED_DIR / "kart.html"
+
+# Personvern i kartet
+KOMMUNE_GRID = 0.05  # kommunens kartpunkt avrundes til dette (grader, ca. 5 km)
+MIN_VIS = 5  # kommuner med færre hendelser enn dette i et utvalg vises som «under 5»
 
 
 def _table_exists(con, name: str) -> bool:
@@ -109,12 +113,34 @@ def collect() -> dict:
     type_cat = [[r[1], r[2]] for r in type_rows]  # samme rekkefølge som types: [kategori, antall]
     tix = {t: i for i, t in enumerate(types)}
 
-    pts = con.execute("""
-        SELECT round(lat, 4), round(lon, 4), oppdragstype, year(dato), month(dato)
-        FROM brann
-        WHERE lat BETWEEN 57.5 AND 81 AND lon BETWEEN 4 AND 32
+    # Personvern: kartet viser kun antall per kommune, aldri enkelthendelser.
+    # Kommunens kartpunkt er median av alle hendelser i kommunen (branner + falske utrykninger),
+    # avrundet til 0,05 grader (ca. 5 km), så det ikke peker på en enkelt adresse.
+    kommuner = con.execute(f"""
+        WITH h AS (
+            SELECT kommunenr, kommunenavn, lat, lon FROM brann
+            UNION ALL
+            SELECT kommunenr, kommunenavn, lat, lon FROM falske
+        )
+        SELECT kommunenr, any_value(kommunenavn),
+               round(median(lat) / {KOMMUNE_GRID}) * {KOMMUNE_GRID},
+               round(median(lon) / {KOMMUNE_GRID}) * {KOMMUNE_GRID}
+        FROM h
+        WHERE kommunenr IS NOT NULL AND lat BETWEEN 57.5 AND 81 AND lon BETWEEN 4 AND 32
+        GROUP BY kommunenr ORDER BY kommunenr
     """).fetchall()
-    points = [[la, lo, tix[t], y, m] for la, lo, t, y, m in pts]
+    kix = {k[0]: i for i, k in enumerate(kommuner)}
+    kommuner = [[nr, navn, round(la, 2), round(lo, 2)] for nr, navn, la, lo in kommuner]
+    # Antall per kommune, hendelsestype og år: [kommune-indeks, type-indeks, år, antall]
+    kommune_counts = [
+        [kix[nr], tix[t], y, n]
+        for nr, t, y, n in con.execute("""
+            SELECT kommunenr, oppdragstype, year(dato), count(*)
+            FROM brann WHERE kommunenr IS NOT NULL AND dato IS NOT NULL
+            GROUP BY ALL
+        """).fetchall()
+        if nr in kix
+    ]
 
     per_year = con.execute("""
         SELECT year(dato), oppdragstype, count(*) FROM brann GROUP BY ALL ORDER BY ALL
@@ -156,7 +182,9 @@ def collect() -> dict:
     return {
         "types": types,
         "typeCat": type_cat,
-        "points": points,
+        "kommuner": kommuner,
+        "kommuneCounts": kommune_counts,
+        "minVis": MIN_VIS,
         "perYear": per_year,
         "perMonth": per_month,
         "perHour": per_hour,
@@ -176,7 +204,6 @@ TEMPLATE = r"""<!doctype html>
 <title>Brann og vær</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <style>
 :root { --bg:#f7f7f5; --panel:#fff; --text:#1d1d1b; --muted:#6b6b66; --line:#e3e3de; --accent:#c2410c; }
@@ -242,7 +269,7 @@ table.big td, table.big th { padding:6px 10px; }
 <body>
 <header>
   <h1>Brannhendelser og vær – foreløpig oversikt</h1>
-  <p>BRIS-uttrekk 2016–2026 og MET-stasjoner. Lokal side – ikke del den, den inneholder koordinater for hendelser.</p>
+  <p>BRIS-uttrekk 2016–2026 og MET-stasjoner. Kartet viser kun antall per kommune, ikke enkelthendelser.</p>
 </header>
 <nav class="tabs">
   <button class="active" data-tab="oversikt">Kart og oversikt</button>
@@ -306,10 +333,8 @@ table.big td, table.big th { padding:6px 10px; }
     <div id="types"></div>
     <h2 style="margin-top:14px">Periode</h2>
     <div class="row">Fra <select id="y0"></select> til <select id="y1"></select></div>
-    <div class="row">Måned <select id="mnd"><option value="0">Alle</option></select></div>
     <h2 style="margin-top:14px">Visning</h2>
-    <label><input type="radio" name="mode" value="heat" checked> Varmekart</label>
-    <label><input type="radio" name="mode" value="points"> Punkter</label>
+    <p class="muted">Sirkelstørrelse = antall hendelser i kommunen. Kommuner med under __MINVIS__ hendelser i utvalget vises som små grå sirkler uten eksakt tall.</p>
     <label><input type="checkbox" id="st"> Værstasjoner <span class="muted" id="stinfo"></span></label>
     <p class="muted" id="wx"></p>
   </div>
@@ -357,10 +382,9 @@ const KATNAVN = { "Brannhendelser tilknyttet bygg":"Branner tilknyttet bygg" };
   sync();
   typesDiv.appendChild(d);
 });
-const years = [...new Set(D.points.map(p=>p[3]))].sort();
+const years = [...new Set(D.kommuneCounts.map(r=>r[2]))].sort();
 for (const id of ["y0","y1"]) { const s = document.getElementById(id); years.forEach(y => s.add(new Option(y,y))); }
 document.getElementById("y1").value = years[years.length-1];
-MONTHS.forEach((m,i) => document.getElementById("mnd").add(new Option(m,i+1)));
 
 // --- kart ---
 const map = L.map("map", { preferCanvas:true });
@@ -380,16 +404,23 @@ if (D.weather) document.getElementById("wx").textContent = `Værdata: ${D.weathe
 function update() {
   const on = new Set([...typesDiv.querySelectorAll(".items input:checked")].map(e=>+e.value));
   const y0 = +document.getElementById("y0").value, y1 = +document.getElementById("y1").value;
-  const m = +document.getElementById("mnd").value;
-  const sel = D.points.filter(p => on.has(p[2]) && p[3]>=y0 && p[3]<=y1 && (!m || p[4]===m));
-  document.getElementById("count").textContent = sel.length.toLocaleString("no");
+  // Summer antall per kommune for valgte typer og år
+  const sum = new Array(D.kommuner.length).fill(0);
+  for (const [k, t, y, n] of D.kommuneCounts) if (on.has(t) && y>=y0 && y<=y1) sum[k] += n;
+  const total = sum.reduce((a,b)=>a+b,0);
+  document.getElementById("count").textContent = total.toLocaleString("no");
   if (layer) map.removeLayer(layer);
-  const mode = document.querySelector("input[name=mode]:checked").value;
-  if (mode === "heat") {
-    layer = L.heatLayer(sel.map(p=>[p[0],p[1],0.6]), { radius:9, blur:12, maxZoom:10 });
-  } else {
-    layer = L.layerGroup(sel.map(p => L.circleMarker([p[0],p[1]], { renderer:canvas, radius:2, stroke:false, fillColor:PALETTE[p[2]%PALETTE.length], fillOpacity:0.6 })));
-  }
+  const max = Math.max(1, ...sum);
+  const accent = css("--accent");
+  layer = L.layerGroup(D.kommuner.map(([nr, navn, la, lo], k) => {
+    const n = sum[k];
+    if (!n) return null;
+    const small = n < D.minVis;
+    return L.circleMarker([la, lo], { renderer:canvas,
+        radius: small ? 3 : 4 + 26*Math.sqrt(n/max),
+        color: small ? "#94a3b8" : accent, weight:1, fillColor: small ? "#94a3b8" : accent, fillOpacity: small ? 0.35 : 0.45 })
+      .bindPopup(`<b>${navn}</b> (${nr})<br>${small ? "Under " + D.minVis : n.toLocaleString("no")} hendelser`);
+  }).filter(Boolean));
   layer.addTo(map);
   if (document.getElementById("st").checked) stLayer.addTo(map); else map.removeLayer(stLayer);
 }
@@ -424,7 +455,7 @@ let analysisDrawn = false;
 document.querySelectorAll(".tabs button").forEach(b => b.addEventListener("click", () => {
   document.querySelectorAll(".tabs button").forEach(x => x.classList.toggle("active", x === b));
   const t = b.dataset.tab;
-  // Varmekartet tåler ikke å tegnes mens kartet er skjult (bredde 0), så laget fjernes og legges på igjen
+  // Kartlaget fjernes mens kartet er skjult (bredde 0) og tegnes på nytt når fanen åpnes igjen
   if (t !== "oversikt" && layer) { map.removeLayer(layer); layer = null; }
   document.getElementById("tab-oversikt").hidden = t !== "oversikt";
   document.getElementById("tab-analyse").hidden = t !== "analyse";
@@ -518,9 +549,11 @@ try { if (localStorage.getItem("fane") === "analyse") document.querySelector('.t
 
 def main() -> None:
     data = collect()
-    html = TEMPLATE.replace("__DATA__", json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+    html = TEMPLATE.replace("__MINVIS__", str(MIN_VIS)).replace(
+        "__DATA__", json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    )
     OUT.write_text(html, encoding="utf-8")
-    print(f"Skrev {OUT} ({OUT.stat().st_size / 1e6:.1f} MB, {len(data['points']):,} punkter, {len(data['stations'])} stasjoner)")
+    print(f"Skrev {OUT} ({OUT.stat().st_size / 1e6:.1f} MB, {len(data['kommuner'])} kommuner, {len(data['stations'])} stasjoner)")
 
 
 if __name__ == "__main__":
